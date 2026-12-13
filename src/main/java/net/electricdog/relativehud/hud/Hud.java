@@ -86,6 +86,14 @@ public class Hud {
         entries.forEach(entry -> slides.put(entry.getKey(), entry.getValue()));
     }
 
+    public SlideType typeOf(Slide slide) {
+        return slides.entrySet().stream().filter(entry -> entry.getValue() == slide).map(Map.Entry::getKey).findFirst().orElse(null);
+    }
+
+    public Slide slide(SlideType type) {
+        return slides.get(type);
+    }
+
     public void remove(Slide slide) {
         slides.values().removeIf(existing -> existing == slide);
     }

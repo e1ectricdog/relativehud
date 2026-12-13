@@ -351,6 +351,14 @@ public class HudEditorScreen extends Screen {
             return true;
         }
 
+        if (event.key() == InputConstants.KEY_Z && event.hasControlDown()) {
+            if (!pressed && activeSlider == null && heldColor == null) {
+                travel(event.hasShiftDown());
+            }
+
+            return true;
+        }
+
         if (carrying && event.isEscape()) {
             releaseColor();
             return true;
@@ -633,7 +641,23 @@ public class HudEditorScreen extends Screen {
         list.add(new Control.Slider(name, () -> ((target.get().getAsInt() >> shift) & 255) / 255.0, value -> target.set().accept((target.get().getAsInt() & ~(255 << shift)) | ((int) Math.round(value * 255) << shift)), value -> String.valueOf(Math.round(value * 255))));
     }
 
-    // took this idea from an old project and I loveeee the qol this brings and time it saves so seamlessly
+    private void travel(boolean forward) {
+        SlideType type = hud.typeOf(selectedSlide);
+
+        if (forward) {
+            layouts.redo();
+        } else {
+            layouts.undo();
+        }
+
+        selectedSlide = hud.slide(type);
+
+        if (type != null && selectedSlide == null) {
+            expanded = null;
+            setFocused(null);
+        }
+    }
+
     private void openHovered(int mouseX, int mouseY) {
         Rect bounds = bounds();
         Slide hovered = bounds == null || panel(bounds).contains(mouseX, mouseY) ? null : slideAt(bounds, mouseX, mouseY);

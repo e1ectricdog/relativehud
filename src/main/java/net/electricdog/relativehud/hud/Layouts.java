@@ -8,6 +8,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,10 +20,13 @@ import org.slf4j.LoggerFactory;
 
 public class Layouts {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final int HISTORY_LIMIT = 100;
     private static final Logger LOGGER = LoggerFactory.getLogger("relativehud");
 
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("relativehud.json");
     private final Map<String, JsonObject> layouts = new LinkedHashMap<>();
+    private final Map<String, Deque<JsonObject>> past = new HashMap<>();
+    private final Map<String, Deque<JsonObject>> future = new HashMap<>();
     private final Hud hud;
     private String current;
     private String written = "";
@@ -71,6 +77,8 @@ public class Layouts {
         }
 
         layouts.remove(name);
+        past.remove(name);
+        future.remove(name);
 
         if (name.equals(current)) {
             current = names().getFirst();
@@ -81,7 +89,50 @@ public class Layouts {
     }
 
     public void save() {
-        layouts.put(current, hud.save());
+        JsonObject state = hud.save();
+        JsonObject previous = layouts.put(current, state);
+
+        if (previous != null && !previous.equals(state)) {
+            remember(past, previous);
+            future.remove(current);
+        }
+
+        write();
+    }
+
+    public void undo() {
+        step(past, future);
+    }
+
+    public void redo() {
+        step(future, past);
+    }
+
+    private void step(Map<String, Deque<JsonObject>> from, Map<String, Deque<JsonObject>> to) {
+        save();
+        Deque<JsonObject> states = from.get(current);
+
+        if (states == null || states.isEmpty()) {
+            return;
+        }
+
+        remember(to, layouts.get(current));
+        JsonObject state = states.pop();
+        layouts.put(current, state);
+        hud.load(state);
+        write();
+    }
+
+    private void remember(Map<String, Deque<JsonObject>> history, JsonObject state) {
+        Deque<JsonObject> states = history.computeIfAbsent(current, name -> new ArrayDeque<>());
+        states.push(state);
+
+        if (states.size() > HISTORY_LIMIT) {
+            states.removeLast();
+        }
+    }
+
+    private void write() {
         String json = GSON.toJson(layouts);
 
         if (json.equals(written)) {
