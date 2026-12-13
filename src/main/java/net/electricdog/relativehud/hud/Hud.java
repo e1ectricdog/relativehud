@@ -107,10 +107,12 @@ public class Hud {
         slides.forEach((type, slide) -> {
             JsonObject entry = new JsonObject();
             entry.addProperty("type", type.name());
+            entry.addProperty("title", slide.style().title);
             entry.addProperty("titleColor", slide.style().titleColor);
             entry.addProperty("valueColor", slide.style().valueColor);
             entry.addProperty("performance", slide.style().performance);
             entry.addProperty("extend", slide.style().extend);
+            entry.addProperty("gradient", slide.style().gradient);
             JsonObject options = new JsonObject();
             slide.options().forEach(option -> options.addProperty(option.name(), option.enabled().getAsBoolean()));
             entry.add("options", options);
@@ -137,10 +139,12 @@ public class Hud {
             JsonObject entry = element.getAsJsonObject();
             SlideType type = SlideType.valueOf(entry.get("type").getAsString());
             Slide slide = type.create();
+            slide.style().title = entry.has("title") ? entry.get("title").getAsString() : "";
             slide.style().titleColor = entry.get("titleColor").getAsInt();
             slide.style().valueColor = entry.get("valueColor").getAsInt();
             slide.style().performance = entry.get("performance").getAsBoolean();
             slide.style().extend = entry.get("extend").getAsBoolean();
+            slide.style().gradient = entry.has("gradient") && entry.get("gradient").getAsBoolean();
             JsonObject options = entry.getAsJsonObject("options");
 
             slide.options().forEach(option -> {
@@ -251,7 +255,7 @@ public class Hud {
         graphics.pose().pushMatrix();
         graphics.pose().translate(left, top);
         graphics.pose().scale(scale, scale);
-        graphics.text(client.font, text, 0, 0, 0xFFFFFFFF);
+        graphics.text(client.font, slide.style().gradient ? slide.blend(text) : text, 0, 0, 0xFFFFFFFF);
         graphics.pose().popMatrix();
     }
 

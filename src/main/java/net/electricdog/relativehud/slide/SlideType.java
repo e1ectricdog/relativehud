@@ -1,13 +1,17 @@
 package net.electricdog.relativehud.slide;
 
 import java.time.LocalTime;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.function.Supplier;
 import net.electricdog.relativehud.slide.types.ClockSlide;
 import net.electricdog.relativehud.slide.types.CoordinatesSlide;
+import net.electricdog.relativehud.slide.types.CustomSlide;
 import net.electricdog.relativehud.slide.types.InfoSlide;
+import net.electricdog.relativehud.slide.types.ServerSlide;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.MouseHandler;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
@@ -31,7 +35,11 @@ public enum SlideType {
     TPS("TPS", () -> new InfoSlide(SlideType::tps, true)),
     TARGET("Looking at", () -> new InfoSlide(SlideType::target)),
     // need mixin to show entities in render versus existing where the camera is looking? ya but cant be bothered
-    ENTITIES("Entities", () -> new InfoSlide(SlideType::entities));
+    ENTITIES("Entities", () -> new InfoSlide(SlideType::entities)),
+    CPS("CPS", () -> new InfoSlide(SlideType::cps)),
+    PLAY_TIME("Play time", () -> new InfoSlide(SlideType::playTime)),
+    SERVER("Server address", ServerSlide::new),
+    CUSTOM("Custom text", CustomSlide::new);
 
     private static long tpsSampleNanos;
     private static long tpsSampleTicks;
@@ -39,6 +47,11 @@ public enum SlideType {
     private static long fpsSampleNanos;
     private static long fpsTotal;
     private static long fpsSamples;
+    private static final ArrayDeque<Long> leftClicks = new ArrayDeque<>();
+    private static final ArrayDeque<Long> rightClicks = new ArrayDeque<>();
+    private static boolean leftDown;
+    private static boolean rightDown;
+    private static long joinedNanos = System.nanoTime();
 
     private final String title;
     private final Supplier<Slide> factory;
@@ -54,6 +67,47 @@ public enum SlideType {
 
     public Slide create() {
         return factory.get();
+    }
+
+    public static void sampleClicks() {
+        MouseHandler mouse = Minecraft.getInstance().mouseHandler;
+        long now = System.nanoTime();
+        boolean left = mouse.isLeftPressed();
+        boolean right = mouse.isRightPressed();
+
+        if (left && !leftDown) {
+            leftClicks.add(now);
+        }
+
+        if (right && !rightDown) {
+            rightClicks.add(now);
+        }
+
+        leftDown = left;
+        rightDown = right;
+    }
+
+    public static void resetPlayTime() {
+        joinedNanos = System.nanoTime();
+    }
+
+    private static int recent(ArrayDeque<Long> clicks) {
+        long cutoff = System.nanoTime() - 1_000_000_000L;
+
+        while (!clicks.isEmpty() && clicks.peekFirst() < cutoff) {
+            clicks.removeFirst();
+        }
+
+        return clicks.size();
+    }
+
+    private static Entry cps() {
+        return entry("CPS: ", recent(leftClicks) + " | " + recent(rightClicks));
+    }
+
+    private static Entry playTime() {
+        long seconds = (System.nanoTime() - joinedNanos) / 1_000_000_000L;
+        return entry("Play time: ", String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60));
     }
 
     private static Entry entry(String title, String value) {

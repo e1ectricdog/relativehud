@@ -12,6 +12,14 @@ public interface Slide {
 
     List<Control.Check> options();
 
+    default Component blend(Component text) {
+        return style().blend(text);
+    }
+
+    default boolean titled() {
+        return true;
+    }
+
     default boolean rated() {
         return false;
     }

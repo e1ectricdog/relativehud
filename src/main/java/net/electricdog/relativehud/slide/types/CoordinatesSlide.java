@@ -24,6 +24,11 @@ public class CoordinatesSlide implements Slide {
     }
 
     @Override
+    public Component blend(Component text) {
+        return colorful ? SlideStyle.spread(text, axisColors) : style.blend(text);
+    }
+
+    @Override
     public SlideStyle style() {
         return style;
     }
@@ -36,6 +41,10 @@ public class CoordinatesSlide implements Slide {
     @Override
     public List<ColorTarget> colors() {
         if (!colorful) {
+            if (style.gradient) {
+                return List.of(new ColorTarget("Start", () -> style.titleColor, value -> style.titleColor = value), new ColorTarget("End", () -> style.valueColor, value -> style.valueColor = value));
+            }
+
             return List.of(new ColorTarget("Text", () -> style.valueColor, value -> style.valueColor = value));
         }
 

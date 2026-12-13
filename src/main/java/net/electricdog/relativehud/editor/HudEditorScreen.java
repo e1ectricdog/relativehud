@@ -2,7 +2,9 @@ package net.electricdog.relativehud.editor;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import net.electricdog.relativehud.RelativeHudClient;
 import net.electricdog.relativehud.hud.Hud;
 import net.electricdog.relativehud.hud.Layouts;
@@ -11,6 +13,7 @@ import net.electricdog.relativehud.slide.Control;
 import net.electricdog.relativehud.slide.Slide;
 import net.electricdog.relativehud.slide.SlideType;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -26,6 +29,8 @@ public class HudEditorScreen extends Screen {
     private static final int DRAG_THRESHOLD = 2;
     private static final int CHECK_SIZE = 10;
     private static final int MENU_ROW_HEIGHT = 12;
+    private static final int TITLE_HEIGHT = 18;
+    private static final long HOVER_OPEN_NANOS = 300_000_000L;
     private static final int PANEL_WIDTH = 140;
     private static final int PANEL_PADDING = 3;
     private static final String ADD_LAYOUT = "+ Add Layout";
@@ -36,6 +41,14 @@ public class HudEditorScreen extends Screen {
     private final Layouts layouts = RelativeHudClient.layouts;
     private Slide selectedSlide;
     private Slide draggingSlide;
+    private Slide titledSlide;
+    private EditBox titleBox;
+    private final Map<String, Slide.ColorTarget> targets = new HashMap<>();
+    private Control.Header heldColor;
+    private Slide hoveredSlide;
+    private boolean carrying;
+    private long hoveredSince;
+    private int carriedColor;
     private Control.Slider activeSlider;
     private Rect dragTrack;
     private String expanded;
@@ -63,6 +76,10 @@ public class HudEditorScreen extends Screen {
     @Override
     protected void init() {
         scroll = 0;
+        titleBox = new EditBox(font, 0, 0, PANEL_WIDTH - 12, 14, Component.literal("Title"));
+        titleBox.setMaxLength(64);
+        titledSlide = null;
+        setFocused(null);
     }
 
     @Override
@@ -87,6 +104,10 @@ public class HudEditorScreen extends Screen {
         drawButton(graphics, closeButton(), "X", mouseX, mouseY);
         drawButton(graphics, layoutButton(), layoutLabel(), mouseX, mouseY);
 
+        if (carrying) {
+            openHovered(mouseX, mouseY);
+        }
+
         boolean blocked = choosing || deleting != null;
         drawEditor(graphics, blocked ? -1 : mouseX, blocked ? -1 : mouseY);
 
@@ -94,6 +115,12 @@ public class HudEditorScreen extends Screen {
             drawConfirm(graphics, mouseX, mouseY);
         } else if (choosing) {
             drawLayouts(graphics, mouseX, mouseY);
+        }
+
+        if (carrying) {
+            Rect swatch = new Rect(mouseX - CHECK_SIZE / 2, mouseY - CHECK_SIZE / 2, CHECK_SIZE, CHECK_SIZE);
+            graphics.fill(swatch.x(), swatch.y(), swatch.right(), swatch.bottom(), 0xFF000000 | carriedColor);
+            swatch.outline(graphics, OUTLINE);
         }
     }
 
@@ -153,6 +180,8 @@ public class HudEditorScreen extends Screen {
             return super.mouseClicked(event, doubleClick);
         }
 
+        setFocused(null);
+
         if (deleting != null) {
             clickConfirm(event.x(), event.y());
             return true;
@@ -178,7 +207,13 @@ public class HudEditorScreen extends Screen {
         Rect bounds = bounds();
 
         if (bounds != null && selected && panel(bounds).contains(event.x(), event.y())) {
-            clickPanel(panel(bounds), event.x(), event.y());
+            if (titleHeight() > 0 && titleBox.isMouseOver(event.x(), event.y())) {
+                setFocused(titleBox);
+                titleBox.mouseClicked(event, doubleClick);
+            } else {
+                clickPanel(panel(bounds), event.x(), event.y());
+            }
+
             return true;
         }
 
@@ -235,6 +270,11 @@ public class HudEditorScreen extends Screen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+        if (heldColor != null) {
+            carrying = carrying || Math.hypot(event.x() - pressX, event.y() - pressY) > DRAG_THRESHOLD;
+            return true;
+        }
+
         if (activeSlider != null) {
             setSlider(activeSlider, dragTrack, event.x());
             return true;
@@ -263,6 +303,16 @@ public class HudEditorScreen extends Screen {
 
     @Override
     public boolean mouseReleased(MouseButtonEvent event) {
+        if (heldColor != null) {
+            if (carrying) {
+                dropColor(event.x(), event.y());
+            } else {
+                heldColor.action().run();
+            }
+
+            releaseColor();
+        }
+
         Rect bounds = bounds();
 
         if (pressed && !moved && bounds != null) {
@@ -301,6 +351,21 @@ public class HudEditorScreen extends Screen {
             return true;
         }
 
+        if (carrying && event.isEscape()) {
+            releaseColor();
+            return true;
+        }
+
+        if (getFocused() == titleBox) {
+            if (event.isEscape() || event.key() == InputConstants.KEY_RETURN) {
+                setFocused(null);
+            } else {
+                super.keyPressed(event);
+            }
+
+            return true;
+        }
+
         Rect bounds = bounds();
         int stepX = event.isLeft() ? -1 : event.isRight() ? 1 : 0;
         int stepY = event.isUp() ? -1 : event.isDown() ? 1 : 0;
@@ -320,6 +385,8 @@ public class HudEditorScreen extends Screen {
         adding = false;
         choosing = false;
         deleting = null;
+        releaseColor();
+        setFocused(null);
         hud.editing = false;
         layouts.save();
         super.removed();
@@ -544,13 +611,16 @@ public class HudEditorScreen extends Screen {
             }
         }
 
+        list.add(new Control.Check("Gradient", () -> selectedSlide.style().gradient, () -> selectedSlide.style().gradient = !selectedSlide.style().gradient));
         list.add(new Control.Check("Extend past group", () -> selectedSlide.style().extend, () -> selectedSlide.style().extend = !selectedSlide.style().extend));
         return list;
     }
 
     private void addColor(List<Control> list, Slide.ColorTarget target) {
         boolean open = target.name().equals(expanded);
-        list.add(new Control.Header(target.name() + (open ? " -" : " +"), target.get(), () -> expanded = open ? null : target.name()));
+        String label = target.name() + (open ? " -" : " +");
+        targets.put(label, target);
+        list.add(new Control.Header(label, target.get(), () -> expanded = open ? null : target.name()));
 
         if (open) {
             addChannel(list, target, "Red", 16);
@@ -563,8 +633,45 @@ public class HudEditorScreen extends Screen {
         list.add(new Control.Slider(name, () -> ((target.get().getAsInt() >> shift) & 255) / 255.0, value -> target.set().accept((target.get().getAsInt() & ~(255 << shift)) | ((int) Math.round(value * 255) << shift)), value -> String.valueOf(Math.round(value * 255))));
     }
 
+    // took this idea from an old project and I loveeee the qol this brings and time it saves so seamlessly
+    private void openHovered(int mouseX, int mouseY) {
+        Rect bounds = bounds();
+        Slide hovered = bounds == null || panel(bounds).contains(mouseX, mouseY) ? null : slideAt(bounds, mouseX, mouseY);
+
+        if (hovered != hoveredSlide) {
+            hoveredSlide = hovered;
+            hoveredSince = System.nanoTime();
+        }
+
+        if (hovered != null && hovered != selectedSlide && System.nanoTime() - hoveredSince >= HOVER_OPEN_NANOS) {
+            selectedSlide = hovered;
+            expanded = null;
+        }
+    }
+
+    private void dropColor(double mouseX, double mouseY) {
+        Rect bounds = bounds();
+
+        if (bounds == null || !selected || !panel(bounds).contains(mouseX, mouseY)) {
+            return;
+        }
+
+        List<Control> controls = controls();
+        int index = controlAt(panel(bounds), controls, mouseY);
+
+        if (index >= 0 && controls.get(index) instanceof Control.Header header) {
+            targets.get(header.name()).set().accept(carriedColor);
+        }
+    }
+
+    private void releaseColor() {
+        heldColor = null;
+        hoveredSlide = null;
+        carrying = false;
+    }
+
     private int controlsHeight(List<Control> controls) {
-        int total = PANEL_PADDING * 2;
+        int total = PANEL_PADDING * 2 + titleHeight();
 
         for (Control control : controls) {
             total += control.height();
@@ -574,7 +681,7 @@ public class HudEditorScreen extends Screen {
     }
 
     private int controlTop(Rect panel, List<Control> controls, int index) {
-        int top = panel.y() + PANEL_PADDING;
+        int top = panel.y() + PANEL_PADDING + titleHeight();
 
         for (int row = 0; row < index; row++) {
             top += controls.get(row).height();
@@ -614,6 +721,25 @@ public class HudEditorScreen extends Screen {
         return new Rect(Hud.clamp(bounds.x(), width - panelWidth), top, panelWidth, panelHeight);
     }
 
+    private int titleHeight() {
+        return !adding && selectedSlide != null && selectedSlide.titled() && !selectedSlide.style().originalTitle.isEmpty() ? TITLE_HEIGHT : 0;
+    }
+
+    private void drawTitleBox(GuiGraphicsExtractor graphics, Rect panel, int mouseX, int mouseY) {
+        if (titledSlide != selectedSlide) {
+            Slide target = selectedSlide;
+            titleBox.setResponder(value -> {});
+            titleBox.setValue(target.style().title);
+            titleBox.setResponder(value -> target.style().title = value);
+            titledSlide = target;
+        }
+
+        titleBox.setHint(Component.literal(selectedSlide.style().originalTitle));
+        titleBox.setX(panel.x() + 6);
+        titleBox.setY(panel.y() + PANEL_PADDING + 1);
+        titleBox.extractRenderState(graphics, mouseX, mouseY, 0);
+    }
+
     private Rect sliderTrack(Rect row) {
         return new Rect(row.x() + 6, row.y() + 14, row.width() - 12, 8);
     }
@@ -633,6 +759,10 @@ public class HudEditorScreen extends Screen {
         if (adding) {
             drawMenu(graphics, panel, mouseX, mouseY);
             return;
+        }
+
+        if (titleHeight() > 0) {
+            drawTitleBox(graphics, panel, mouseX, mouseY);
         }
 
         List<Control> controls = controls();
@@ -716,7 +846,12 @@ public class HudEditorScreen extends Screen {
         switch (controls.get(index)) {
             case Control.Check check -> check.flip().run();
             case Control.Button button -> button.action().run();
-            case Control.Header header -> header.action().run();
+            case Control.Header header -> {
+                heldColor = header;
+                carriedColor = header.color().getAsInt();
+                pressX = mouseX;
+                pressY = mouseY;
+            }
             case Control.Slider slider -> {
                 activeSlider = slider;
                 dragTrack = sliderTrack(new Rect(panel.x(), controlTop(panel, controls, index), panel.width(), slider.height()));
