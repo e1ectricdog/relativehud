@@ -20,7 +20,7 @@ public class SlideStyle {
     public Component compose(Entry entry) {
         int tint = performance && entry.rating() >= 0 ? RelativeHudClient.HUD.performanceColors[entry.rating()] : valueColor;
         originalTitle = entry.title();
-        String shown = title.isEmpty() ? originalTitle : title;
+        String shown = title.isEmpty() ? originalTitle : title.equals(" ") ? "" : title;
         return Component.empty().append(Component.literal(shown).withColor(titleColor)).append(entry.value().copy().withColor(tint));
     }
 

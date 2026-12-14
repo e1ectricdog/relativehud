@@ -1,14 +1,23 @@
 package net.electricdog.relativehud.editor;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import net.electricdog.relativehud.RelativeHudClient;
+import net.electricdog.relativehud.hud.GearWidget;
+import net.electricdog.relativehud.hud.ImageWidget;
+import net.electricdog.relativehud.hud.Images;
 import net.electricdog.relativehud.hud.Hud;
 import net.electricdog.relativehud.hud.Layouts;
 import net.electricdog.relativehud.hud.Rect;
+import net.electricdog.relativehud.hud.TextWidget;
+import net.electricdog.relativehud.hud.Widget;
+import net.electricdog.relativehud.hud.WidgetType;
 import net.electricdog.relativehud.slide.Control;
 import net.electricdog.relativehud.slide.Slide;
 import net.electricdog.relativehud.slide.SlideType;
@@ -34,6 +43,8 @@ public class HudEditorScreen extends Screen {
     private static final int PANEL_WIDTH = 140;
     private static final int PANEL_PADDING = 3;
     private static final String ADD_LAYOUT = "+ Add Layout";
+    private static final String ADD_WIDGET = "+ Add Widget";
+    private static final String NO_WIDGETS = "Right click to add a widget";
     private static final int MENU_BACKGROUND = 0xF0000000;
     private static final String[] PERFORMANCE_NAMES = {"Bad", "Unkind", "Average", "Excellent"};
 
@@ -45,20 +56,22 @@ public class HudEditorScreen extends Screen {
     private EditBox titleBox;
     private final Map<String, Slide.ColorTarget> targets = new HashMap<>();
     private Control.Header heldColor;
-    private Slide hoveredSlide;
+    private Object hoveredTarget;
     private boolean carrying;
     private long hoveredSince;
     private int carriedColor;
     private Control.Slider activeSlider;
     private Rect dragTrack;
     private String expanded;
-    private boolean selected;
     private boolean wasSelected;
     private boolean pressed;
     private boolean moved;
     private boolean adding;
     private boolean choosing;
     private String deleting;
+    private Rect contextMenu;
+    private List<MenuItem> menuItems = List.of();
+    private Widget selectedWidget;
     private int scroll;
     private double pressX;
     private double pressY;
@@ -66,6 +79,9 @@ public class HudEditorScreen extends Screen {
     private double grabY;
     private int guideX = -1;
     private int guideY = -1;
+
+    private record MenuItem(String label, int color, Runnable action) {
+    }
 
     // re going over this and and i'm sure ive duplicated and classified
 
@@ -75,26 +91,46 @@ public class HudEditorScreen extends Screen {
 
     @Override
     protected void init() {
+        hud.preview = true;
         scroll = 0;
         titleBox = new EditBox(font, 0, 0, PANEL_WIDTH - 12, 14, Component.literal("Title"));
         titleBox.setMaxLength(64);
         titledSlide = null;
+        contextMenu = null;
         setFocused(null);
     }
 
     @Override
     public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-        Rect bounds = bounds();
+        List<Rect> boxes = hud.widgets.stream().map(widget -> widget.bounds(width, height)).filter(box -> box != null).sorted((first, second) -> Integer.compare(first.x(), second.x())).toList();
+        TreeSet<Integer> edges = new TreeSet<>(List.of(0, height));
 
-        if (bounds == null) {
-            graphics.fill(0, 0, width, height, DIM);
-            return;
+        for (Rect box : boxes) {
+            edges.add(box.y());
+            edges.add(box.bottom());
         }
 
-        graphics.fill(0, 0, width, bounds.y(), DIM);
-        graphics.fill(0, bounds.y(), bounds.x(), bounds.bottom(), DIM);
-        graphics.fill(bounds.right(), bounds.y(), width, bounds.bottom(), DIM);
-        graphics.fill(0, bounds.bottom(), width, height, DIM);
+        int top = 0;
+
+        for (int bottom : edges.tailSet(0, false)) {
+            int left = 0;
+
+            for (Rect box : boxes) {
+                if (box.y() <= top && box.bottom() >= bottom) {
+                    if (box.x() > left) {
+                        graphics.fill(left, top, box.x(), bottom, DIM);
+                    }
+
+                    left = Math.max(left, box.right());
+                }
+            }
+
+            if (left < width) {
+                graphics.fill(left, top, width, bottom, DIM);
+            }
+
+            top = bottom;
+        }
     }
 
     @Override
@@ -108,13 +144,17 @@ public class HudEditorScreen extends Screen {
             openHovered(mouseX, mouseY);
         }
 
-        boolean blocked = choosing || deleting != null;
+        boolean blocked = choosing || deleting != null || contextMenu != null;
         drawEditor(graphics, blocked ? -1 : mouseX, blocked ? -1 : mouseY);
 
         if (deleting != null) {
             drawConfirm(graphics, mouseX, mouseY);
         } else if (choosing) {
             drawLayouts(graphics, mouseX, mouseY);
+        }
+
+        if (contextMenu != null) {
+            drawContextMenu(graphics, mouseX, mouseY);
         }
 
         if (carrying) {
@@ -135,23 +175,30 @@ public class HudEditorScreen extends Screen {
             graphics.fill(0, lineY, width, lineY + 1, OUTLINE);
         }
 
+        if (hud.widgets.isEmpty()) {
+            graphics.centeredText(font, NO_WIDGETS, width / 2, (height - font.lineHeight) / 2, HOVER);
+        }
+
         Rect bounds = bounds();
+        boolean overPanel = bounds != null && panel(bounds).contains(mouseX, mouseY);
+        Widget hovered = widgetAt(mouseX, mouseY);
+
+        if (hovered != null && hovered != selectedWidget && !overPanel && !pressed) {
+            hovered.bounds(width, height).outline(graphics, HOVER);
+        }
 
         if (bounds == null) {
             return;
         }
 
-        boolean overPanel = selected && panel(bounds).contains(mouseX, mouseY);
+        bounds.outline(graphics, OUTLINE);
+        TextWidget text = text();
 
-        if (selected || bounds.contains(mouseX, mouseY)) {
-            bounds.outline(graphics, selected ? OUTLINE : HOVER);
-        }
-
-        if (selected) {
-            List<Slide> slides = hud.visibleSlides();
+        if (text != null) {
+            List<Slide> slides = text.visibleSlides();
 
             for (int index = 0; index < slides.size(); index++) {
-                Rect slide = hud.slideBounds(bounds, index);
+                Rect slide = text.slideBounds(bounds, index);
 
                 if (slides.get(index) == selectedSlide || (moved && slides.get(index) == draggingSlide)) {
                     slide.outline(graphics, OUTLINE);
@@ -161,7 +208,7 @@ public class HudEditorScreen extends Screen {
             }
         }
 
-        if (selected && hud.editing && !moved && !overPanel) {
+        if (editing() && !moved && !overPanel) {
             Rect control = editControlAt(bounds, mouseX, mouseY);
 
             if (control != null) {
@@ -169,18 +216,33 @@ public class HudEditorScreen extends Screen {
             }
         }
 
-        if (selected && !moved) {
+        if (!moved) {
             drawPanel(graphics, panel(bounds), mouseX, mouseY);
         }
     }
 
     @Override
     public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (event.button() == InputConstants.MOUSE_BUTTON_RIGHT && deleting == null && heldColor == null && activeSlider == null && !pressed) {
+            Rect area = bounds();
+
+            if (area == null || !panel(area).contains(event.x(), event.y())) {
+                openContextMenu(event.x(), event.y());
+            }
+
+            return true;
+        }
+
         if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) {
             return super.mouseClicked(event, doubleClick);
         }
 
         setFocused(null);
+
+        if (contextMenu != null) {
+            clickContextMenu(event.x(), event.y());
+            return true;
+        }
 
         if (deleting != null) {
             clickConfirm(event.x(), event.y());
@@ -206,7 +268,7 @@ public class HudEditorScreen extends Screen {
 
         Rect bounds = bounds();
 
-        if (bounds != null && selected && panel(bounds).contains(event.x(), event.y())) {
+        if (bounds != null && panel(bounds).contains(event.x(), event.y())) {
             if (titleHeight() > 0 && titleBox.isMouseOver(event.x(), event.y())) {
                 setFocused(titleBox);
                 titleBox.mouseClicked(event, doubleClick);
@@ -217,55 +279,57 @@ public class HudEditorScreen extends Screen {
             return true;
         }
 
-        if (bounds != null && hud.editing) {
+        if (bounds != null && editing()) {
             Rect control = editControlAt(bounds, event.x(), event.y());
 
             if (control != null) {
-                if (control.equals(hud.addBounds(bounds))) {
-                    adding = !adding;
-                    selectedSlide = null;
-                    expanded = null;
-                }
-
-                List<Slide> visible = hud.visibleSlides();
-
-                for (int index = 0; index < visible.size(); index++) {
-                    if (visible.size() > 1 && control.equals(hud.deleteBounds(bounds, index))) {
-                        Slide removed = visible.get(index);
-                        hud.remove(removed);
-
-                        if (removed == selectedSlide) {
-                            selectedSlide = null;
-                            expanded = null;
-                        }
-
-                        break;
-                    }
-                }
-
+                clickEditControl(text(), bounds, control);
                 return true;
             }
         }
 
         adding = false;
+        Widget clicked = widgetAt(event.x(), event.y());
+        wasSelected = clicked != null && clicked == selectedWidget;
+        select(clicked);
 
-        if (bounds != null && bounds.contains(event.x(), event.y())) {
-            wasSelected = selected;
-            selected = true;
+        if (clicked != null) {
+            Rect area = bounds();
             pressed = true;
             pressX = event.x();
             pressY = event.y();
-            grabX = event.x() - bounds.x();
-            grabY = event.y() - bounds.y();
-            draggingSlide = hud.editing ? slideAt(bounds, event.x(), event.y()) : null;
-            return true;
+            grabX = event.x() - area.x();
+            grabY = event.y() - area.y();
+            draggingSlide = editing() ? slideAt(text(), area, event.x(), event.y()) : null;
         }
 
-        selected = false;
-        selectedSlide = null;
-        expanded = null;
-        hud.editing = false;
         return true;
+    }
+
+    private void clickEditControl(TextWidget text, Rect bounds, Rect control) {
+        if (control.equals(text.addBounds(bounds))) {
+            adding = !adding;
+            selectedSlide = null;
+            expanded = null;
+        }
+
+        List<Slide> visible = text.visibleSlides();
+
+        for (int index = 0; index < visible.size(); index++) {
+            if (control.equals(text.deleteBounds(bounds, index))) {
+                Slide removed = visible.get(index);
+                text.remove(removed);
+
+                if (text.visibleSlides().isEmpty()) {
+                    removeWidget(text);
+                } else if (removed == selectedSlide) {
+                    selectedSlide = null;
+                    expanded = null;
+                }
+
+                return;
+            }
+        }
     }
 
     @Override
@@ -288,11 +352,11 @@ public class HudEditorScreen extends Screen {
 
         if (pressed && draggingSlide != null && (moved || Math.hypot(event.x() - pressX, event.y() - pressY) > DRAG_THRESHOLD)) {
             moved = true;
-            hud.moveTo(draggingSlide, (int) Math.floor((event.y() - bounds.y() - Hud.PADDING) / hud.slideHeight()));
+            text().moveTo(draggingSlide, (int) Math.floor((event.y() - bounds.y() - Widget.PADDING) / text().slideHeight()));
             return true;
         }
 
-        if (pressed && !hud.editing && (moved || Math.hypot(event.x() - pressX, event.y() - pressY) > DRAG_THRESHOLD)) {
+        if (pressed && !editing() && (moved || Math.hypot(event.x() - pressX, event.y() - pressY) > DRAG_THRESHOLD)) {
             moved = true;
             move(bounds, event.x() - grabX, event.y() - grabY);
             return true;
@@ -315,8 +379,8 @@ public class HudEditorScreen extends Screen {
 
         Rect bounds = bounds();
 
-        if (pressed && !moved && bounds != null) {
-            Slide clicked = slideAt(bounds, event.x(), event.y());
+        if (pressed && !moved && bounds != null && text() != null) {
+            Slide clicked = slideAt(text(), bounds, event.x(), event.y());
             Slide next = wasSelected && clicked != selectedSlide ? clicked : null;
 
             if (next != selectedSlide) {
@@ -339,6 +403,14 @@ public class HudEditorScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
+        if (contextMenu != null) {
+            if (event.isEscape()) {
+                contextMenu = null;
+            }
+
+            return true;
+        }
+
         if (choosing || deleting != null) {
             if (event.isEscape()) {
                 if (deleting != null) {
@@ -378,9 +450,9 @@ public class HudEditorScreen extends Screen {
         int stepX = event.isLeft() ? -1 : event.isRight() ? 1 : 0;
         int stepY = event.isUp() ? -1 : event.isDown() ? 1 : 0;
 
-        if (selected && bounds != null && (stepX != 0 || stepY != 0)) {
-            hud.x = Hud.clamp(bounds.x() + stepX, width - bounds.width());
-            hud.y = Hud.clamp(bounds.y() + stepY, height - bounds.height());
+        if (bounds != null && (stepX != 0 || stepY != 0)) {
+            selectedWidget.x = Hud.clamp(bounds.x() + stepX, width - bounds.width());
+            selectedWidget.y = Hud.clamp(bounds.y() + stepY, height - bounds.height());
             layouts.save();
             return true;
         }
@@ -393,9 +465,11 @@ public class HudEditorScreen extends Screen {
         adding = false;
         choosing = false;
         deleting = null;
+        contextMenu = null;
         releaseColor();
         setFocused(null);
-        hud.editing = false;
+        select(null);
+        hud.preview = false;
         layouts.save();
         super.removed();
     }
@@ -406,7 +480,64 @@ public class HudEditorScreen extends Screen {
     }
 
     private Rect bounds() {
-        return hud.bounds(width, height);
+        return selectedWidget == null ? null : selectedWidget.bounds(width, height);
+    }
+
+    private TextWidget text() {
+        return selectedWidget instanceof TextWidget text ? text : null;
+    }
+
+    private boolean editing() {
+        return text() != null && text().editing;
+    }
+
+    private Widget widgetAt(double mouseX, double mouseY) {
+        Rect current = bounds();
+
+        if (current != null && current.contains(mouseX, mouseY)) {
+            return selectedWidget;
+        }
+
+        for (Widget widget : hud.widgets.reversed()) {
+            Rect area = widget.bounds(width, height);
+
+            if (area != null && area.contains(mouseX, mouseY)) {
+                return widget;
+            }
+        }
+
+        return null;
+    }
+
+    private void select(Widget widget) {
+        if (widget == selectedWidget) {
+            return;
+        }
+
+        if (text() != null) {
+            text().editing = false;
+        }
+
+        selectedWidget = widget;
+        selectedSlide = null;
+        expanded = null;
+        adding = false;
+    }
+
+    private void addWidget(WidgetType type, double mouseX, double mouseY) {
+        Widget widget = type.create();
+        widget.x = (int) mouseX / GRID * GRID;
+        widget.y = (int) mouseY / GRID * GRID;
+        hud.widgets.add(widget);
+        select(widget);
+    }
+
+    private void removeWidget(Widget widget) {
+        if (widget == selectedWidget) {
+            select(null);
+        }
+
+        hud.widgets.remove(widget);
     }
 
     private Rect closeButton() {
@@ -434,7 +565,7 @@ public class HudEditorScreen extends Screen {
     }
 
     private Rect layoutDelete(Rect row) {
-        return new Rect(row.right() - Hud.DELETE_WIDTH, row.y(), Hud.DELETE_WIDTH, row.height());
+        return new Rect(row.right() - TextWidget.DELETE_WIDTH, row.y(), TextWidget.DELETE_WIDTH, row.height());
     }
 
     private void drawLayouts(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
@@ -460,7 +591,7 @@ public class HudEditorScreen extends Screen {
             graphics.text(font, name, row.x() + 4, row.y() + 2, OUTLINE);
 
             if (deletable) {
-                hud.drawDelete(graphics, delete);
+                TextWidget.drawDelete(graphics, delete);
             }
         }
 
@@ -508,11 +639,7 @@ public class HudEditorScreen extends Screen {
     }
 
     private void clearSelection() {
-        selected = false;
-        selectedSlide = null;
-        expanded = null;
-        adding = false;
-        hud.editing = false;
+        select(null);
     }
 
     private Rect confirmBox() {
@@ -562,11 +689,11 @@ public class HudEditorScreen extends Screen {
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
     }
 
-    private Slide slideAt(Rect bounds, double mouseX, double mouseY) {
-        List<Slide> slides = hud.visibleSlides();
+    private Slide slideAt(TextWidget text, Rect bounds, double mouseX, double mouseY) {
+        List<Slide> slides = text.visibleSlides();
 
         for (int index = 0; index < slides.size(); index++) {
-            if (hud.slideBounds(bounds, index).contains(mouseX, mouseY)) {
+            if (text.slideBounds(bounds, index).contains(mouseX, mouseY)) {
                 return slides.get(index);
             }
         }
@@ -575,15 +702,15 @@ public class HudEditorScreen extends Screen {
     }
 
     private Rect editControlAt(Rect bounds, double mouseX, double mouseY) {
-        for (int index = 0; index < hud.visibleSlides().size(); index++) {
-            Rect delete = hud.deleteBounds(bounds, index);
+        for (int index = 0; index < text().visibleSlides().size(); index++) {
+            Rect delete = text().deleteBounds(bounds, index);
 
             if (delete.contains(mouseX, mouseY)) {
                 return delete;
             }
         }
 
-        Rect add = hud.addBounds(bounds);
+        Rect add = text().addBounds(bounds);
         return add.contains(mouseX, mouseY) ? add : null;
     }
 
@@ -595,13 +722,31 @@ public class HudEditorScreen extends Screen {
         }
 
         if (selectedSlide == null) {
-            list.add(new Control.Slider("Transparency", () -> hud.transparency, value -> hud.transparency = (float) value, value -> Math.round(value * 100) + "%"));
-            list.add(new Control.Slider("Text size", () -> (hud.scale - Hud.MIN_SCALE) / (Hud.MAX_SCALE - Hud.MIN_SCALE), value -> hud.scale = Math.round((Hud.MIN_SCALE + value * (Hud.MAX_SCALE - Hud.MIN_SCALE)) * 20) / 20F, value -> Math.round((Hud.MIN_SCALE + value * (Hud.MAX_SCALE - Hud.MIN_SCALE)) * 20) * 5 + "%"));
-            list.add(new Control.Button(() -> "Align: " + hud.align.label, () -> hud.align = hud.align.next()));
-            list.add(new Control.Button(() -> hud.editing ? "Stop editing" : "Edit", () -> {
-                hud.editing = !hud.editing;
-                adding = false;
-            }));
+            Widget widget = selectedWidget;
+            list.add(new Control.Slider("Transparency", () -> widget.transparency, value -> widget.transparency = (float) value, value -> Math.round(value * 100) + "%"));
+
+            if (widget.sizable()) {
+                list.add(new Control.Slider("Size", () -> (widget.scale - Widget.MIN_SCALE) / (widget.maxScale() - Widget.MIN_SCALE), value -> widget.scale = Math.round((Widget.MIN_SCALE + value * (widget.maxScale() - Widget.MIN_SCALE)) * 20) / 20F, value -> Math.round((Widget.MIN_SCALE + value * (widget.maxScale() - Widget.MIN_SCALE)) * 20) * 5 + "%"));
+            }
+
+            if (widget instanceof TextWidget text) {
+                list.add(new Control.Button(() -> "Align: " + text.align.label, () -> text.align = text.align.next()));
+                list.add(new Control.Button(() -> text.editing ? "Stop editing" : "Edit", () -> {
+                    text.editing = !text.editing;
+                    adding = false;
+                }));
+            }
+
+            if (widget instanceof GearWidget gear) {
+                list.add(new Control.Button(() -> gear.horizontal ? "Horizontal" : "Vertical", () -> gear.horizontal = !gear.horizontal));
+            }
+
+            widget.addControls(list);
+            widget.colors().forEach(target -> addColor(list, target));
+
+            if (widget.hasBackground()) {
+                addColor(list, new Slide.ColorTarget("Background", () -> widget.backgroundColor, value -> widget.backgroundColor = value));
+            }
 
             return list;
         }
@@ -642,7 +787,10 @@ public class HudEditorScreen extends Screen {
     }
 
     private void travel(boolean forward) {
-        SlideType type = hud.typeOf(selectedSlide);
+        Widget previous = selectedWidget;
+        int index = hud.widgets.indexOf(previous);
+        SlideType type = text() == null ? null : text().typeOf(selectedSlide);
+        boolean wasEditing = editing();
 
         if (forward) {
             layouts.redo();
@@ -650,25 +798,113 @@ public class HudEditorScreen extends Screen {
             layouts.undo();
         }
 
-        selectedSlide = hud.slide(type);
+        if (previous == null || hud.widgets.contains(previous)) {
+            return;
+        }
 
-        if (type != null && selectedSlide == null) {
+        boolean restored = index >= 0 && index < hud.widgets.size() && hud.widgets.get(index).type() == previous.type();
+        selectedWidget = restored ? hud.widgets.get(index) : null;
+        selectedSlide = null;
+        adding = false;
+
+        if (text() != null) {
+            text().editing = wasEditing;
+            selectedSlide = text().slide(type);
+        }
+
+        if (selectedSlide == null) {
             expanded = null;
             setFocused(null);
         }
     }
 
+    private void openContextMenu(double mouseX, double mouseY) {
+        Widget target = widgetAt(mouseX, mouseY);
+
+        if (target != null) {
+            openMenu(mouseX, mouseY, List.of(new MenuItem("Bring to Front", OUTLINE, () -> reorder(target, true)), new MenuItem("Send to Back", OUTLINE, () -> reorder(target, false)), new MenuItem("Delete Widget", 0xFFFF5555, () -> removeWidget(target))));
+            return;
+        }
+
+        List<MenuItem> types = Arrays.stream(WidgetType.values()).map(type -> new MenuItem(type.title(), OUTLINE, () -> addWidget(type, mouseX, mouseY))).toList();
+        openMenu(mouseX, mouseY, List.of(new MenuItem(ADD_WIDGET, 0xFF55FF55, () -> openMenu(mouseX, mouseY, types))));
+    }
+
+    private void reorder(Widget widget, boolean front) {
+        hud.widgets.remove(widget);
+        hud.widgets.add(front ? hud.widgets.size() : 0, widget);
+        select(null);
+    }
+
+    private void openMenu(double mouseX, double mouseY, List<MenuItem> items) {
+        int menuWidth = items.stream().mapToInt(item -> font.width(item.label())).max().orElse(0) + 16;
+        int menuHeight = items.size() * MENU_ROW_HEIGHT + 4;
+        contextMenu = new Rect(Hud.clamp((int) mouseX, width - menuWidth), Hud.clamp((int) mouseY, height - menuHeight), menuWidth, menuHeight);
+        menuItems = items;
+        choosing = false;
+        adding = false;
+        setFocused(null);
+    }
+
+    private void clickContextMenu(double mouseX, double mouseY) {
+        Rect menu = contextMenu;
+        contextMenu = null;
+
+        for (int index = 0; index < menuItems.size(); index++) {
+            if (menuRow(menu, index).contains(mouseX, mouseY)) {
+                menuItems.get(index).action().run();
+                return;
+            }
+        }
+    }
+
+    private void drawContextMenu(GuiGraphicsExtractor graphics, int mouseX, int mouseY) {
+        contextMenu.fill(graphics, MENU_BACKGROUND);
+
+        for (int index = 0; index < menuItems.size(); index++) {
+            Rect row = menuRow(contextMenu, index);
+
+            if (row.contains(mouseX, mouseY)) {
+                row.outline(graphics, OUTLINE);
+            }
+
+            graphics.centeredText(font, menuItems.get(index).label(), row.x() + row.width() / 2, row.y() + 2, menuItems.get(index).color());
+        }
+    }
+
+    @Override
+    public void onFilesDrop(List<Path> files) {
+        Path file = files.stream().filter(Images::supported).findFirst().orElse(null);
+        String name = file == null ? null : Images.add(file);
+
+        if (name == null) {
+            return;
+        }
+
+        if (!(selectedWidget instanceof ImageWidget)) {
+            addWidget(WidgetType.IMAGE, width / 2.0, height / 2.0);
+        }
+
+        ((ImageWidget) selectedWidget).show(name);
+        layouts.save();
+    }
+
     private void openHovered(int mouseX, int mouseY) {
         Rect bounds = bounds();
-        Slide hovered = bounds == null || panel(bounds).contains(mouseX, mouseY) ? null : slideAt(bounds, mouseX, mouseY);
+        Widget widget = bounds != null && panel(bounds).contains(mouseX, mouseY) ? null : widgetAt(mouseX, mouseY);
+        Slide hovered = widget instanceof TextWidget text ? slideAt(text, widget.bounds(width, height), mouseX, mouseY) : null;
 
-        if (hovered != hoveredSlide) {
-            hoveredSlide = hovered;
+        Object target = hovered != null ? hovered : widget != null && (widget.hasBackground() || !widget.colors().isEmpty()) ? widget : null;
+
+        if (target != hoveredTarget) {
+            hoveredTarget = target;
             hoveredSince = System.nanoTime();
         }
 
-        if (hovered != null && hovered != selectedSlide && System.nanoTime() - hoveredSince >= HOVER_OPEN_NANOS) {
+        if (target != null && target != selectedSlide && (target != selectedWidget || selectedSlide != null) && System.nanoTime() - hoveredSince >= HOVER_OPEN_NANOS) {
+            select(widget);
             selectedSlide = hovered;
+            setFocused(null);
             expanded = null;
         }
     }
@@ -676,7 +912,7 @@ public class HudEditorScreen extends Screen {
     private void dropColor(double mouseX, double mouseY) {
         Rect bounds = bounds();
 
-        if (bounds == null || !selected || !panel(bounds).contains(mouseX, mouseY)) {
+        if (bounds == null || !panel(bounds).contains(mouseX, mouseY)) {
             return;
         }
 
@@ -690,7 +926,7 @@ public class HudEditorScreen extends Screen {
 
     private void releaseColor() {
         heldColor = null;
-        hoveredSlide = null;
+        hoveredTarget = null;
         carrying = false;
     }
 
@@ -728,7 +964,7 @@ public class HudEditorScreen extends Screen {
 
     private Rect panel(Rect bounds) {
         int panelWidth = PANEL_WIDTH;
-        int panelHeight = adding ? Math.max(1, hud.availableTypes().size()) * MENU_ROW_HEIGHT + 4 : controlsHeight(controls());
+        int panelHeight = adding ? Math.max(1, text().availableTypes().size()) * MENU_ROW_HEIGHT + 4 : controlsHeight(controls());
         int right = bounds.right() + GRID;
         int left = bounds.x() - panelWidth - GRID;
 
@@ -825,7 +1061,7 @@ public class HudEditorScreen extends Screen {
     }
 
     private void drawMenu(GuiGraphicsExtractor graphics, Rect panel, int mouseX, int mouseY) {
-        List<SlideType> types = hud.availableTypes();
+        List<SlideType> types = text().availableTypes();
 
         if (types.isEmpty()) {
             graphics.text(font, "All added", panel.x() + 6, panel.y() + 4, HOVER);
@@ -848,11 +1084,11 @@ public class HudEditorScreen extends Screen {
 
     private void clickPanel(Rect panel, double mouseX, double mouseY) {
         if (adding) {
-            List<SlideType> types = hud.availableTypes();
+            List<SlideType> types = text().availableTypes();
 
             for (int index = 0; index < types.size(); index++) {
                 if (menuRow(panel, index).contains(mouseX, mouseY)) {
-                    hud.add(types.get(index));
+                    text().add(types.get(index));
                     adding = false;
                 }
             }
@@ -891,8 +1127,8 @@ public class HudEditorScreen extends Screen {
     private void move(Rect bounds, double newX, double newY) {
         guideX = findGuide(newX, bounds.width(), width);
         guideY = findGuide(newY, bounds.height(), height);
-        hud.x = position(newX, bounds.width(), width, guideX);
-        hud.y = position(newY, bounds.height(), height, guideY);
+        selectedWidget.x = position(newX, bounds.width(), width, guideX);
+        selectedWidget.y = position(newY, bounds.height(), height, guideY);
     }
 
     private int findGuide(double raw, int size, int screenSize) {
